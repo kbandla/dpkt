@@ -216,9 +216,12 @@ class Ethernet(dpkt.Packet):
 
         elif getattr(self, 'vlan_tags', None):
             # set last tag type to next layer pointed by self.data
-            last_tag_type = self.type  # default
+            last_tag_type = self.type
+            if self.type in _ETH_TYPES_QINQ and isinstance(self.vlan_tags[-1], VLANtag8021Q):
+                # The outer TPID does not identify an unregistered payload.
+                last_tag_type = self.vlan_tags[-1].type
             if isinstance(self.data, dpkt.Packet):
-                last_tag_type = self._typesw_rev.get(self.data.__class__, self.type)
+                last_tag_type = self._typesw_rev.get(self.data.__class__, last_tag_type)
 
             # set encapsulation types
             t1 = self.vlan_tags[0]
@@ -812,6 +815,7 @@ def test_eth_802dot1q_with_unfamiliar_data():
     assert eth.vlan_tags[0].type == ETH_TYPE_PROFINET
     assert isinstance(eth.data, bytes)
     assert eth.data == profinet_data
+    assert bytes(eth) == s
 
 
 def test_eth_802dot1q_with_arp_data():  # https://github.com/kbandla/dpkt/issues/460
@@ -873,3 +877,82 @@ def test_eth_novell():
     assert isinstance(eth.data, dpkt.ipx.IPX)
     assert eth.data.tc == 2
     assert eth.data.data == b''
+
+
+def test_eth_vlan_raw_roundtrip():
+    for outer_type in (ETH_TYPE_8021Q, ETH_TYPE_8021AD, ETH_TYPE_QINQ1, ETH_TYPE_QINQ2):
+        for depth in (1, 2):
+            tags = b''
+            if depth == 2:
+                tags = struct.pack('>HH', 10, ETH_TYPE_8021Q)
+            tags += struct.pack('>HH', 20, ETH_TYPE_PROFINET)
+            wire = b'\xff' * 6 + b'foobar' + struct.pack('>H', outer_type) + tags + b'payload'
+
+            eth = Ethernet(wire)
+            assert eth.type == outer_type
+            assert len(eth.vlan_tags) == depth
+            assert isinstance(eth.data, bytes)
+            assert bytes(eth) == wire
+            assert bytes(Ethernet(bytes(eth))) == wire
+
+
+def test_eth_vlan_manual_raw_type():
+    for outer_type in (ETH_TYPE_8021Q, ETH_TYPE_8021AD):
+        for depth in (1, 2):
+            for type_in_tag in (False, True):
+                eth = Ethernet(type=outer_type if type_in_tag else ETH_TYPE_PROFINET)
+                eth.vlan_tags = [VLANtag8021Q(id=10) for _ in range(depth)]
+                if type_in_tag:
+                    eth.vlan_tags[-1].type = ETH_TYPE_PROFINET
+                eth.data = b'payload'
+                wire = bytes(eth)
+                expected_outer = outer_type if type_in_tag else (ETH_TYPE_8021Q if depth == 1 else ETH_TYPE_8021AD)
+                assert struct.unpack('>H', wire[12:14])[0] == expected_outer
+                assert struct.unpack('>H', wire[12 + 4 * depth:14 + 4 * depth])[0] == ETH_TYPE_PROFINET
+                assert bytes(eth) == wire
+                assert bytes(Ethernet(wire)) == wire
+
+
+def test_eth_vlan_unregistered_packet_type():
+    class PrivatePayload(dpkt.Packet):
+        __hdr__ = ()
+
+    assert PrivatePayload not in Ethernet._typesw_rev
+    for depth in (1, 2):
+        for type_in_tag in (False, True):
+            eth = Ethernet(type=ETH_TYPE_8021AD if type_in_tag else ETH_TYPE_PROFINET)
+            eth.vlan_tags = [VLANtag8021Q(id=10) for _ in range(depth)]
+            if type_in_tag:
+                eth.vlan_tags[-1].type = ETH_TYPE_PROFINET
+            eth.data = PrivatePayload(data=b'payload')
+            wire = bytes(eth)
+            assert struct.unpack('>H', wire[12 + 4 * depth:14 + 4 * depth])[0] == ETH_TYPE_PROFINET
+            assert bytes(Ethernet(wire)) == wire
+
+
+def test_eth_vlan_registered_packet_overrides_tag():
+    from .arp import ARP
+    from .ip import IP
+
+    for packet, inner_type in ((ARP(), ETH_TYPE_ARP), (IP(), ETH_TYPE_IP)):
+        for depth in (1, 2):
+            tags = struct.pack('>HH', 10, ETH_TYPE_8021Q) if depth == 2 else b''
+            tags += struct.pack('>HH', 20, ETH_TYPE_PROFINET)
+            wire = b'\xff' * 6 + b'foobar' + struct.pack('>H', ETH_TYPE_8021AD) + tags + b'payload'
+            eth = Ethernet(wire)
+            eth.data = packet
+            wire = bytes(eth)
+            assert struct.unpack('>H', wire[12 + 4 * depth:14 + 4 * depth])[0] == inner_type
+            assert isinstance(Ethernet(wire).data, type(packet))
+            assert bytes(Ethernet(wire)) == wire
+
+
+def test_eth_vlan_raw_length():
+    from .ip import IP
+
+    llc_snap = b'\xaa\xaa\x03\x00\x00\x00\x08\x00' + bytes(IP())
+    wire = b'\xff' * 6 + b'foobar' + struct.pack('>HHH', ETH_TYPE_8021Q, 10, len(llc_snap)) + llc_snap
+    eth = Ethernet(wire)
+    assert isinstance(eth.data, bytes)
+    assert bytes(eth) == wire
+    assert bytes(Ethernet(bytes(eth))) == wire
