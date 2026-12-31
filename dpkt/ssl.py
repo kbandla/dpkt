@@ -62,14 +62,12 @@ class TLS(dpkt.Packet):
         dpkt.Packet.__init__(self, *args, **kwargs)
 
     def unpack(self, buf):
-        # this either unpacks the entire buffer into 1 or multiple TLSRecord's 
-        # or throws NeedData if the buffer is incomplete (truncated).
-        # tls_multi_factory() will do the same, but gracefully; it will unpack 
-        # multiple TLS records and catch NeedData if the buffer was incomplete
-        while buf:
-            tlsrec = TLSRecord(buf)
+        # Unlike tls_multi_factory, this path raises on a partial record.
+        offset = 0
+        while offset < len(buf):
+            tlsrec = _tls_record_at(buf, offset)
             self.records.append(tlsrec)
-            buf = buf[5 + tlsrec.length:]  # 5 = TLSRecord.__hdr_len__
+            offset += len(tlsrec)
         self.data = b''
 
 
@@ -459,6 +457,18 @@ class SSLFactory(object):
         return SSL2(buf)
 
 
+def _tls_record_at(buf, offset):
+    """Pass just one record to TLSRecord to avoid copying the remaining stream."""
+    start = offset + TLSRecord.__hdr_len__
+    if start > len(buf):
+        return TLSRecord(buf[offset:])  # Preserve the short-header error.
+    length = struct.unpack('>H', buf[start - 2:start])[0]
+    end = start + length
+    if end > len(buf):
+        raise dpkt.NeedData('TLSRecord data was too short.')
+    return TLSRecord(buf[offset:end])
+
+
 def tls_multi_factory(buf):
     """
     Attempt to parse one or more TLSRecord's out of buf
@@ -480,7 +490,7 @@ def tls_multi_factory(buf):
         v = buf[i + 1:i + 3]
         if v in SSL3_VERSION_BYTES:
             try:
-                msg = TLSRecord(buf[i:])
+                msg = _tls_record_at(buf, i)
                 msgs.append(msg)
             except dpkt.NeedData:
                 break
@@ -925,6 +935,46 @@ class TestTLSMultiFactory(object):
 
         with pytest.raises(SSL3Exception, match='Bad TLS version in buf: '):
             tls_multi_factory(_hexdecode(b'000000000000'))
+
+
+def test_tls_multi_factory_record_boundaries():
+    empty = b'\x17\x03\x03\x00\x00'
+    record = b'\x17\x03\x03\x00\x03abc'
+    for tail in (record[:4], record[:5], record[:-1]):
+        msgs, used = tls_multi_factory(empty + record + tail)
+        assert [m.data for m in msgs] == [b'', b'abc']
+        assert used == len(empty + record)
+
+
+def test_tls_multi_factory_bounded_slices():
+    class TrackedBytes(bytes):
+        def __getitem__(self, key):
+            value = super(TrackedBytes, self).__getitem__(key)
+            if isinstance(key, slice):
+                assert len(value) <= len(record)
+            return value
+
+        def __getslice__(self, start, stop):  # Python 2
+            return self.__getitem__(slice(start, stop))
+
+    payload = b'\x17\x03\x03\x00\x00' + b'a' * 252
+    record = b'\x17\x03\x03\x01\x01' + payload
+    buf = TrackedBytes(record * 32)
+    msgs, used = tls_multi_factory(buf)
+    assert used == len(buf)
+    assert [m.data for m in msgs] == [payload] * 32
+    assert [m.data for m in TLS(buf).records] == [payload] * 32
+    partial = TrackedBytes(b'\x17\x03\x03\xff\xff' + b'x' * 1024)
+    assert tls_multi_factory(partial) == ([], 0)
+
+
+def test_tls_strict_truncation():
+    import pytest
+
+    record = b'\x17\x03\x03\x00\x03abc'
+    for tail in (record[:4], record[:-1]):
+        with pytest.raises(dpkt.NeedData):
+            TLS(record + tail)
 
 
 def test_ssl2():
